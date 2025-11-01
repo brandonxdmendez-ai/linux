@@ -1,0 +1,185 @@
+# ...existing code...
+version: "3.9"
+
+services:
+  optios11:
+    image: dockurr/windows
+    container_name: optios11
+    env_file: .env
+    environment:
+      VERSION: "11"
+      ISO_FILE: "OptiOS_11_PRO_25H2_V1.21_x64.iso"
+      USERNAME: ${WINDOWS_USERNAME:-DML-Admin}
+      PASSWORD: ${WINDOWS_PASSWORD:-dml@system_core}
+      RAM_SIZE: ${RAM_SIZE:-14G}
+      CPU_CORES: ${CPU_CORES:-4}
+      DISK_SIZE: ${DISK_SIZE:-120G}
+      ENABLE_KVM: "1"
+      ENABLE_HUGEPAGES: "1"
+      ENABLE_VNC: ${ENABLE_VNC:-0}
+      VNC_PORT: ${VNC_PORT:-5901}
+    privileged: true
+    cap_add:
+      - NET_ADMIN
+      - SYS_NICE
+    security_opt:
+      - seccomp:unconfined
+    cpuset: "${CPU_SET:-0-3}"
+    cpu_shares: ${CPU_SHARES:-2048}
+    oom_score_adj: -900
+    devices:
+      - /dev/kvm:/dev/kvm
+      - /dev/net/tun:/dev/net/tun
+      - /dev/hugepages:/dev/hugepages
+    volumes:
+      - type: bind
+        source: /tmp/optios-data
+        target: /mnt/disco1
+      - optios11-data:/mnt/windows-data
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro
+      - /workspaces/pc:/workspace  # scripts y configuraciones en el workspace
+    tmpfs:
+      - /tmp:rw,size=1g
+    network_mode: "host"
+    healthcheck:
+      test: ["CMD-SHELL", "test -d /mnt/windows-data || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: ${DEPLOY_MEMORY_LIMIT:-16G}
+          cpus: "${DEPLOY_CPUS:-3.5}"
+
+  host-tuner:
+    image: ubuntu:24.04
+    container_name: host-tuner
+    privileged: true
+    pid: "host"
+    network_mode: "host"
+    cap_add:
+      - SYS_ADMIN
+      - SYS_TIME
+      - SYS_RESOURCE
+      - NET_ADMIN
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - /:/host:rw        # permite escribir /host/... (se necesita precaución)
+      - /proc:/proc:ro
+      - /sys:/sys:ro
+      - /workspaces/pc:/workspace:ro
+    entrypoint: ["/bin/bash","-c"]
+    command:
+      - |
+        set -euo pipefail
+        echo "Creando archivos de tuning en host (/host)..."
+
+        # sysctl persistente
+        cat > /host/etc/sysctl.d/99-optios-advanced.conf <<'EOF'
+        # Ajustes para baja latencia / mejor rendimiento
+        vm.swappiness = 1
+        vm.vfs_cache_pressure = 50
+        vm.dirty_ratio = 10
+        vm.dirty_background_ratio = 5
+        vm.nr_hugepages = 512
+        net.core.somaxconn = 65535
+        net.core.netdev_max_backlog = 5000
+        net.core.rmem_max = 16777216
+        net.core.wmem_max = 16777216
+        net.ipv4.tcp_rmem = 4096 87380 16777216
+        net.ipv4.tcp_wmem = 4096 65536 16777216
+        net.ipv4.tcp_congestion_control = bbr
+        net.ipv4.tcp_low_latency = 1
+        EOF
+
+        # crear script de hugepages en el host
+        cat > /host/usr/local/sbin/hugepages-setup.sh <<'EOF'
+        #!/bin/bash
+        echo 512 > /proc/sys/vm/nr_hugepages
+        mkdir -p /dev/hugepages
+        mount -t hugetlbfs none /dev/hugepages || true
+        EOF
+        chmod +x /host/usr/local/sbin/hugepages-setup.sh
+
+        # systemd service en el host
+        cat > /host/etc/systemd/system/hugepages.service <<'EOF'
+        [Unit]
+        Description=Reserve hugepages and mount hugetlbfs
+        DefaultDependencies=no
+        Before=sysinit.target
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/hugepages-setup.sh
+        RemainAfterExit=yes
+
+        [Install]
+        WantedBy=multi-user.target
+        EOF
+
+        # aplicar sysctl en el host (requiere poder ejecutar chroot systemctl/sysctl)
+        echo "Aplicando sysctl en host..."
+        chroot /host /bin/bash -c "sysctl --system || true"
+
+        # ejecutar script de hugepages en el host
+        echo "Ejecutando hugepages-setup en host..."
+        chroot /host /usr/local/sbin/hugepages-setup.sh || true
+
+        # habilitar servicio en el host (intentar usar systemctl blanco dentro del host)
+        if chroot /host /bin/bash -c "command -v systemctl >/dev/null 2>&1"; then
+          chroot /host /bin/bash -c "systemctl daemon-reload || true; systemctl enable --now hugepages.service || true"
+        else
+          echo "systemctl no disponible dentro del host chroot; habilite el servicio manualmente si lo desea."
+        fi
+
+        echo "Creando scripts útiles en /host/workspaces/pc (si no existen)..."
+        mkdir -p /host/workspaces/pc
+        # copiar (si existen) scripts preparados desde workspace montado
+        if [ -f /workspace/host-tuning.sh ]; then
+          cp /workspace/host-tuning.sh /host/workspaces/pc/host-tuning.sh
+          chmod +x /host/workspaces/pc/host-tuning.sh
+        fi
+        if [ -f /workspace/host-tuning-advanced.sh ]; then
+          cp /workspace/host-tuning-advanced.sh /host/workspaces/pc/host-tuning-advanced.sh
+          chmod +x /host/workspaces/pc/host-tuning-advanced.sh
+        fi
+        if [ -f /workspace/vfio-bind.sh ]; then
+          cp /workspace/vfio-bind.sh /host/workspaces/pc/vfio-bind.sh
+          chmod +x /host/workspaces/pc/vfio-bind.sh
+        fi
+        if [ -f /workspace/irq-affinity.sh ]; then
+          cp /workspace/irq-affinity.sh /host/workspaces/pc/irq-affinity.sh
+          chmod +x /host/workspaces/pc/irq-affinity.sh
+        fi
+        if [ -f /workspace/qemu-windows11.sh ]; then
+          cp /workspace/qemu-windows11.sh /host/workspaces/pc/qemu-windows11.sh
+          chmod +x /host/workspaces/pc/qemu-windows11.sh
+        fi
+
+        echo "host-tuner finalizado. Verificaciones rápidas (host):"
+        echo "- net.ipv4.tcp_congestion_control ->"; chroot /host /bin/bash -c "sysctl -n net.ipv4.tcp_congestion_control" || true
+        echo "- nr_hugepages ->"; chroot /host /bin/bash -c "cat /proc/sys/vm/nr_hugepages" || true
+        echo "IMPORTANTE: algunos cambios (GRUB/IOMMU/vfio) requieren reinicio del host."
+        sleep 2
+        echo "host-tuner container exiting."
+    restart: "no"
+
+volumes:
+  optios11-data:
+    driver: local
+
+# ...existing code...
+# NOTA IMPORTANTE:
+# - host-tuner es poderoso y puede modificar el host (archivos en /etc, /usr/local, /proc). Usar solo en entornos controlados.
+# - Passthrough de GPU/NIC y cambios en GRUB requieren editar /etc/default/grub y reiniciar el host.
+# - Antes de ejecutar: revise y edite qemu-windows11.sh, vfio-bind.sh y .env en /workspaces/pc para ajustar rutas y PCI IDs.
